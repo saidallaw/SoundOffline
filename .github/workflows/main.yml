@@ -1,26 +1,56 @@
-
 name: Build APK
-
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
-
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Unpack uploaded source
+        run: |
+          if [ -f Sma3ni.zip ]; then
+            unzip -o -q Sma3ni.zip && git rm -q --cached Sma3ni.zip && rm Sma3ni.zip
+            git config user.name build && git config user.email build@users.noreply.github.com
+            git add -A && git commit -qm "Update app source" && git push
+          fi
       - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
+        with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+        with: { gradle-version: "8.9" }
+      - run: gradle assembleDebug --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
         with:
           name: SoundOffline-apk
           path: app/build/outputs/apk/debug/*.apk
+  check:
+    needs: build
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Live download check
+        continue-on-error: true
+        run: gradle testDebugUnitTest --no-daemon -i
+      - run: sudo chmod 666 /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          script: bash .github/phone-check.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: check-results
+          path: |
+            shots/
+            app/build/reports/
