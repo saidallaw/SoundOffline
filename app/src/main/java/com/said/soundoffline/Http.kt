@@ -3,11 +3,13 @@ package com.said.soundoffline
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class ScException(msg: String) : IOException(msg)
+class CancelledException : IOException("cancelled")
 class HttpError(val code: Int) : IOException("HTTP $code")
 
 object Http {
@@ -38,10 +40,22 @@ object Http {
 
     /**
      * Downloads in 4 MB Range chunks (YouTube throttles / rejects big single requests).
-     * Each chunk is retried up to 3 times.
+     * Each chunk is retried up to 4 times, rotating between the given user agents.
      */
-    fun downloadRanged(url: String, out: File, userAgent: String, onProgress: (Float) -> Unit): File {
+    fun downloadRanged(url: String, out: File, userAgents: List<String>, onProgress: (Float) -> Unit): File {
         val tmp = File(out.path + ".part")
+        try {
+            rangedInto(tmp, url, userAgents, onProgress)
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
+        }
+        out.delete()
+        if (!tmp.renameTo(out)) throw ScException("فشل حفظ الملف")
+        return out
+    }
+
+    private fun rangedInto(tmp: File, url: String, userAgents: List<String>, onProgress: (Float) -> Unit) {
         var pos = 0L
         var total = -1L
         tmp.outputStream().buffered().use { os ->
@@ -50,10 +64,10 @@ object Http {
                 var lastErr: IOException? = null
                 var chunk: ByteArray? = null
                 var full = false
-                for (attempt in 0 until 3) {
+                for (attempt in 0 until 4) {
                     try {
                         val req = Request.Builder().url(url)
-                            .header("User-Agent", userAgent)
+                            .header("User-Agent", userAgents[attempt % userAgents.size])
                             .header("Range", "bytes=$pos-$end")
                             .build()
                         client.newCall(req).execute().use { r ->
@@ -78,10 +92,8 @@ object Http {
                 if (data.isEmpty()) break
                 if (total > 0) onProgress((pos.toFloat() / total).coerceAtMost(1f))
             }
+            if (pos == 0L) throw ScException("الملف نزل فاضي. جرب تاني")
         }
-        out.delete()
-        if (!tmp.renameTo(out)) throw ScException("فشل حفظ الملف")
-        return out
     }
 
     private fun fetchBytes(url: String, ua: String): ByteArray {
@@ -136,23 +148,24 @@ object Http {
         }
         val out = File(dir, "$baseName.$ext")
         val tmp = File(out.path + ".part")
-        tmp.outputStream().buffered().use { os ->
+        try {
+          tmp.outputStream().buffered().use { os ->
             initUri?.let { os.write(fetchBytes(abs(it), ua)) }
             segments.forEachIndexed { i, seg ->
                 os.write(fetchBytes(abs(seg), ua))
                 onProgress((i + 1f) / segments.size)
             }
+          }
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
         }
         out.delete()
         if (!tmp.renameTo(out)) throw ScException("فشل حفظ الملف")
         return out
     }
 
-    /** YouTube stream URLs from mobile clients expect the matching app user agent. */
-    fun youtubeUa(streamUrl: String): String =
-        when (streamUrl.toHttpUrlOrNull()?.queryParameter("c")?.uppercase()) {
-            "ANDROID", "ANDROID_VR" -> "com.google.android.youtube/19.28.35 (Linux; U; Android 14) gzip"
-            "IOS" -> "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)"
-            else -> DESKTOP_UA
-        }
+    /** Stream URLs are issued to NewPipe's visionOS client, so try that user agent first, then a browser one. */
+    fun youtubeUas(): List<String> =
+        listOf(YoutubeParsingHelper.getVisionOsUserAgent(null), DESKTOP_UA)
 }

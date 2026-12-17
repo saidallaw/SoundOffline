@@ -10,6 +10,11 @@ class Library(context: Context) {
     val audioDir = File(context.filesDir, "audio")
     val thumbDir = File(context.filesDir, "thumbs")
 
+    /** Removes leftovers of downloads that were interrupted. Call only when nothing is downloading. */
+    fun cleanTemp() {
+        audioDir.listFiles { f -> f.name.endsWith(".part") || f.name.endsWith(".tmp") }?.forEach { it.delete() }
+    }
+
     @Synchronized
     fun load(): List<Track> = try {
         val arr = JSONArray(file.readText())

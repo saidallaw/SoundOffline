@@ -2,7 +2,10 @@
 
 package com.said.soundoffline
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -98,6 +101,8 @@ import java.util.Locale
 
 private val Orange = Color(0xFFFF5500)
 
+private val VIDEO_HEIGHTS = listOf(360, 480, 720, 1080)
+
 private val QUICK_SEARCHES = listOf(
     "كتاب مسموع كامل",
     "رواية مسموعة",
@@ -113,6 +118,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) handleShare(intent)
+        // Only for showing download progress in the notification shade; everything works if refused.
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         setContent { App(vm) }
     }
 
@@ -124,7 +133,7 @@ class MainActivity : ComponentActivity() {
     private fun handleShare(i: Intent?) {
         if (i?.action != Intent.ACTION_SEND) return
         val text = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
-        vm.download(text)
+        vm.requestDownload(text)
     }
 }
 
@@ -142,7 +151,7 @@ fun App(vm: MainViewModel) {
             Scaffold(
                 topBar = {
                     TopAppBar(
-                        title = { Text("ساوند أوفلاين") },
+                        title = { Text("سمعني") },
                         colors = TopAppBarDefaults.topAppBarColors(
                             containerColor = Orange, titleContentColor = Color.White,
                         ),
@@ -162,6 +171,10 @@ fun App(vm: MainViewModel) {
                     }
                 }
             }
+
+            vm.askFor?.let { DownloadDialog(vm, it) }
+
+            if (vm.videoOpen && vm.currentTrack?.isVideo == true) VideoScreen(vm)
 
             toDelete?.let { list ->
                 AlertDialog(
@@ -192,8 +205,44 @@ private fun DownloadStatus(vm: MainViewModel) {
             val pv = p
             if (pv != null) LinearProgressIndicator(progress = { pv }, modifier = Modifier.fillMaxWidth())
             else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            TextButton(onClick = { vm.cancelDownloads() }) { Text("إلغاء التحميل") }
         }
     }
+}
+
+/** Audio or video? Shown for every YouTube download. */
+@Composable
+private fun DownloadDialog(vm: MainViewModel, url: String) {
+    var video by remember(url) { mutableStateOf(vm.choice.video) }
+    var height by remember(url) { mutableIntStateOf(vm.choice.height) }
+    AlertDialog(
+        onDismissRequest = { vm.dismissAsk() },
+        title = { Text("تحمّله إيه؟") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FilterChip(selected = !video, onClick = { video = false }, label = { Text("🎧 صوت") })
+                    FilterChip(selected = video, onClick = { video = true }, label = { Text("🎬 فيديو") })
+                }
+                if (video) {
+                    Text("الجودة", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        VIDEO_HEIGHTS.forEach { h ->
+                            FilterChip(selected = height == h, onClick = { height = h }, label = { Text("${h}p") })
+                        }
+                    }
+                    Text(
+                        "لو الجودة دي مش موجودة هينزل أقرب جودة أقل منها. كل ما الجودة تعلى المساحة بتزيد.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                } else {
+                    Text("الأنسب للكتب والروايات، ومساحته أقل بكتير.", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = { Button(onClick = { vm.confirmDownload(Choice(video, height)) }) { Text("تحميل") } },
+        dismissButton = { TextButton(onClick = { vm.dismissAsk() }) { Text("إلغاء") } },
+    )
 }
 
 @Composable
@@ -246,12 +295,12 @@ private fun LibraryTab(vm: MainViewModel, onDelete: (List<Track>) -> Unit) {
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                    keyboardActions = KeyboardActions(onGo = { vm.download(vm.input) }),
+                    keyboardActions = KeyboardActions(onGo = { vm.requestDownload(vm.input) }),
                 )
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { clipboard.getText()?.text?.let { vm.input = it } }) { Text("لصق") }
-                    Button(onClick = { vm.download(vm.input) }, enabled = vm.input.isNotBlank()) {
+                    Button(onClick = { vm.requestDownload(vm.input) }, enabled = vm.input.isNotBlank()) {
                         Text("تحميل أوفلاين")
                     }
                 }
@@ -380,9 +429,11 @@ private fun TrackRow(vm: MainViewModel, t: Track, compact: Boolean, onDelete: ()
                     fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
                     style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
                 )
+                val mb = remember(t.path) { File(t.path).length() / (1024 * 1024) }
                 val sub = buildString {
+                    if (t.isVideo) append("🎬 ")
                     if (!compact && t.artist.isNotBlank()) append(t.artist).append(" • ")
-                    append(fmt(t.durationMs))
+                    append(fmt(t.durationMs)).append(" • $mb MB")
                     if (isDone) append(" • خلصت ✓")
                     if (t.chapters.isNotEmpty()) append(" • ${t.chapters.size} فصل")
                 }
@@ -477,8 +528,10 @@ private fun SectionTitle(text: String) {
 
 @Composable
 private fun SuggestionRow(vm: MainViewModel, s: Suggestion) {
-    val downloaded = vm.isDownloaded(s)
-    val pending = s.url in vm.pendingUrls
+    val audio = vm.hasAudio(s)
+    val video = vm.hasVideo(s)
+    val isSc = s.key?.startsWith("sc:") == true
+    val pending = vm.isPending(s.url)
     Card(modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
             Thumb(s.thumbUrl, 64.dp)
@@ -494,9 +547,14 @@ private fun SuggestionRow(vm: MainViewModel, s: Suggestion) {
             }
             Spacer(Modifier.width(6.dp))
             when {
-                downloaded -> Text("✓", color = Orange, fontWeight = FontWeight.Bold, modifier = Modifier.padding(8.dp))
+                audio && (video || isSc) ->
+                    Text("✓", color = Orange, fontWeight = FontWeight.Bold, modifier = Modifier.padding(8.dp))
                 pending -> CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                else -> FilledTonalButton(onClick = { vm.download(s.url) }) { Text("تحميل") }
+                else -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    FilledTonalButton(onClick = { vm.requestDownload(s.url) }) { Text("تحميل") }
+                    if (audio) Text("✓ صوت", color = Orange, style = MaterialTheme.typography.labelSmall)
+                    if (video) Text("✓ فيديو", color = Orange, style = MaterialTheme.typography.labelSmall)
+                }
             }
         }
     }
@@ -571,7 +629,10 @@ private fun PlayerBar(vm: MainViewModel, t: Track) {
                     }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (t.isVideo) {
+                    Button(onClick = { vm.videoOpen = true }) { Text("🎬 اعرض الفيديو") }
+                }
                 if (t.chapters.isNotEmpty()) {
                     OutlinedButton(onClick = { showChapters = true }) { Text("الفصول (${t.chapters.size})") }
                 }

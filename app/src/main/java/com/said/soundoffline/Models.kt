@@ -6,6 +6,9 @@ import java.io.File
 
 data class Chapter(val title: String, val startMs: Long)
 
+/** What the user asked for. Video only applies to YouTube; SoundCloud is always audio. */
+data class Choice(val video: Boolean = false, val height: Int = 480)
+
 /** Something the user could download: a video/track or a whole playlist. */
 data class Suggestion(
     val url: String,
@@ -19,7 +22,7 @@ data class Suggestion(
 )
 
 data class Track(
-    val key: String,              // "yt:<id>" or "sc:<id>"
+    val key: String,              // "yt:<id>", "ytv:<id>" (video) or "sc:<id>"
     val title: String,
     val artist: String,
     val durationMs: Long,
@@ -32,7 +35,11 @@ data class Track(
     val addedAt: Long,
     val chapters: List<Chapter> = emptyList(),
     val related: List<Suggestion> = emptyList(),
-)
+    val isVideo: Boolean = false,
+) {
+    /** Same key for the audio and video copies of one YouTube video. */
+    val baseKey: String get() = if (isVideo) key.replaceFirst("ytv:", "yt:") else key
+}
 
 /** A resolved item waiting to be downloaded. */
 class Pending(
@@ -45,6 +52,7 @@ class Pending(
     val sourceUrl: String,
     val collection: String?,
     val order: Int,
+    val isVideo: Boolean,
     val fetch: (dir: File, onProgress: (Float) -> Unit) -> Fetched,
 )
 
@@ -78,7 +86,7 @@ fun Track.toJson(): JSONObject = JSONObject()
     .put("key", key).put("title", title).put("artist", artist)
     .put("durationMs", durationMs).put("path", path).put("thumbPath", thumbPath ?: "")
     .put("source", source).put("sourceUrl", sourceUrl).put("collection", collection ?: "")
-    .put("order", order).put("addedAt", addedAt)
+    .put("order", order).put("addedAt", addedAt).put("isVideo", isVideo)
     .put("chapters", JSONArray().also { a ->
         chapters.forEach { a.put(JSONObject().put("t", it.title).put("s", it.startMs)) }
     })
@@ -103,5 +111,6 @@ fun trackFromJson(o: JSONObject): Track {
             val c = ch.getJSONObject(it); Chapter(c.optString("t"), c.optLong("s"))
         },
         related = (0 until rel.length()).map { suggestionFromJson(rel.getJSONObject(it)) },
+        isVideo = o.optBoolean("isVideo"),
     )
 }

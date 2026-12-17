@@ -24,6 +24,7 @@ import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.StreamType
+import org.schabi.newpipe.extractor.stream.VideoStream
 import java.io.File
 
 /** OkHttp bridge that NewPipeExtractor uses for all its requests. */
@@ -48,7 +49,7 @@ private class NpDownloader : Downloader() {
     }
 }
 
-/** YouTube + SoundCloud via NewPipeExtractor: resolve links, download audio, search. */
+/** YouTube + SoundCloud via NewPipeExtractor: resolve links, download audio or video, search. */
 object Media {
     private val yt: StreamingService get() = ServiceList.YouTube
     private val sc: StreamingService get() = ServiceList.SoundCloud
@@ -99,24 +100,26 @@ object Media {
         return parsed.newBuilder().host(cleanHost).query(null).fragment(null).build().toString()
     }
 
-    fun resolve(text: String): List<Pending> {
+    /** SoundCloud has no video, so a video choice silently becomes audio there. */
+    fun resolve(text: String, wanted: Choice): List<Pending> {
         ensureInit()
         var url = Regex("https?://\\S+").find(text)?.value?.trimEnd('.', ',', ')', '"', '\'')
             ?: throw ScException("مفيش رابط في النص ده")
         val service = serviceFor(url) ?: throw ScException("الرابط لازم يكون من يوتيوب أو ساوند كلاود")
         if (isSoundCloud(service)) url = cleanSoundCloudUrl(url)
+        val choice = if (isSoundCloud(service)) Choice(video = false) else wanted
         return when (service.getLinkTypeByUrl(url)) {
             StreamingService.LinkType.STREAM -> {
                 val info = StreamInfo.getInfo(service, url)
-                listOf(pendingFromInfo(service, info))
+                listOf(pendingFromInfo(service, info, choice))
             }
-            StreamingService.LinkType.PLAYLIST -> playlist(service, url)
+            StreamingService.LinkType.PLAYLIST -> playlist(service, url, choice)
             else -> throw ScException("الرابط لازم يكون لمقطع/فيديو أو قائمة تشغيل")
         }
     }
 
-    private fun pendingFromInfo(s: StreamingService, info: StreamInfo) = Pending(
-        key = prefix(s) + info.id,
+    private fun pendingFromInfo(s: StreamingService, info: StreamInfo, c: Choice) = Pending(
+        key = modeKey(prefix(s) + info.id, c),
         title = info.name,
         artist = info.uploaderName ?: "",
         durationMs = info.duration * 1000,
@@ -125,10 +128,14 @@ object Media {
         sourceUrl = info.url,
         collection = null,
         order = 0,
-        fetch = { dir, p -> fetch(s, info, dir, p) },
+        isVideo = c.video,
+        fetch = { dir, p -> fetch(s, info, c, dir, p) },
     )
 
-    private fun playlist(s: StreamingService, url: String): List<Pending> {
+    /** Audio and video copies of the same item live side by side in the library. */
+    private fun modeKey(key: String, c: Choice) = if (c.video) key.replaceFirst("yt:", "ytv:") else key
+
+    private fun playlist(s: StreamingService, url: String, c: Choice): List<Pending> {
         val info = PlaylistInfo.getInfo(s, url)
         val items = ArrayList<StreamInfoItem>(info.relatedItems)
         var page = info.nextPage
@@ -139,10 +146,10 @@ object Media {
             page = if (more.hasNextPage()) more.nextPage else null
         }
         if (items.isEmpty()) throw ScException("القائمة فاضية")
-        val name = info.name
+        val name = if (c.video) "${info.name} (فيديو)" else info.name
         return items.mapIndexed { i, item ->
             Pending(
-                key = keyFor(s, item.url) ?: (prefix(s) + item.url),
+                key = modeKey(keyFor(s, item.url) ?: (prefix(s) + item.url), c),
                 title = item.name,
                 artist = item.uploaderName ?: "",
                 durationMs = item.duration.coerceAtLeast(0) * 1000,
@@ -151,23 +158,17 @@ object Media {
                 sourceUrl = item.url,
                 collection = name,
                 order = i,
-                fetch = { dir, p -> fetch(s, StreamInfo.getInfo(s, item.url), dir, p) },
+                isVideo = c.video,
+                fetch = { dir, p -> fetch(s, StreamInfo.getInfo(s, item.url), c, dir, p) },
             )
         }
     }
 
-    private fun fetch(s: StreamingService, info: StreamInfo, dir: File, onProgress: (Float) -> Unit): Fetched {
-        val audio = pickAudio(info.audioStreams) ?: throw ScException("مفيش صوت متاح للمقطع ده")
+    private fun fetch(
+        s: StreamingService, info: StreamInfo, c: Choice, dir: File, onProgress: (Float) -> Unit,
+    ): Fetched {
         dir.mkdirs()
-        val url = audio.content
-        val base = (if (isSoundCloud(s)) "sc_" else "yt_") + info.id.replace(Regex("[^A-Za-z0-9_-]"), "_")
-        val ua = if (isSoundCloud(s)) Http.DESKTOP_UA else Http.youtubeUa(url)
-        val file = if (audio.deliveryMethod == DeliveryMethod.HLS) {
-            Http.downloadHls(url, dir, base, audio.format?.suffix, ua, onProgress)
-        } else {
-            val ext = audio.format?.suffix?.ifBlank { null } ?: "audio"
-            Http.downloadRanged(url, File(dir, "$base.$ext"), ua, onProgress)
-        }
+        val file = if (c.video) fetchVideo(info, c.height, dir, onProgress) else fetchAudio(s, info, dir, onProgress)
         return Fetched(
             file = file,
             chapters = info.streamSegments.map { Chapter(it.title, it.startTimeSeconds * 1000L) },
@@ -175,6 +176,68 @@ object Media {
             thumbUrl = bestThumb(info.thumbnails),
             durationMs = info.duration * 1000,
         )
+    }
+
+    private fun safeId(info: StreamInfo) = info.id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+
+    private fun fetchAudio(s: StreamingService, info: StreamInfo, dir: File, onProgress: (Float) -> Unit): File {
+        val audio = pickAudio(info.audioStreams) ?: throw ScException("مفيش صوت متاح للمقطع ده")
+        val url = audio.content
+        val base = (if (isSoundCloud(s)) "sc_" else "yt_") + safeId(info)
+        val uas = if (isSoundCloud(s)) listOf(Http.DESKTOP_UA) else Http.youtubeUas()
+        return if (audio.deliveryMethod == DeliveryMethod.HLS) {
+            Http.downloadHls(url, dir, base, audio.format?.suffix, uas.first(), onProgress)
+        } else {
+            val ext = audio.format?.suffix?.ifBlank { null } ?: "audio"
+            Http.downloadRanged(url, File(dir, "$base.$ext"), uas, onProgress)
+        }
+    }
+
+    /** H.264 in MP4 up to [height]: plays on every phone and can be joined with AAC audio without re-encoding. */
+    private fun fetchVideo(info: StreamInfo, height: Int, dir: File, onProgress: (Float) -> Unit): File {
+        val out = File(dir, "ytv_${safeId(info)}.mp4")
+        val uas = Http.youtubeUas()
+        val audio = pickAudio(info.audioStreams.filter {
+            it.format == MediaFormat.M4A && it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP
+        })
+        val split = if (audio != null) pickVideo(info.videoOnlyStreams, height) else null
+        val muxed = pickVideo(info.videoStreams, height)
+
+        // A ready-made file with sound already inside wins when its quality is at least as good.
+        if (muxed != null && (split == null || lines(muxed) >= lines(split))) {
+            return Http.downloadRanged(muxed.content, out, uas, onProgress)
+        }
+        if (split == null || audio == null) throw ScException("مفيش فيديو متاح للمقطع ده. جرب تحمّله صوت")
+
+        val v = File(dir, "ytv_${safeId(info)}.video.tmp")
+        val a = File(dir, "ytv_${safeId(info)}.audio.tmp")
+        val joined = File(dir, "ytv_${safeId(info)}.joined.tmp")
+        try {
+            Http.downloadRanged(split.content, v, uas) { onProgress(it * 0.85f) }
+            Http.downloadRanged(audio.content, a, uas) { onProgress(0.85f + it * 0.13f) }
+            Muxer.mux(v, a, joined)
+            out.delete()
+            if (!joined.renameTo(out)) throw ScException("فشل حفظ الملف")
+            onProgress(1f)
+            return out
+        } finally {
+            v.delete(); a.delete(); joined.delete()
+        }
+    }
+
+    /** "720p60" -> 720. The label is the short side, so it is right for vertical videos too. */
+    private fun lines(v: VideoStream): Int =
+        Regex("^\\d+").find(v.resolution)?.value?.toIntOrNull() ?: v.height
+
+    /** Best quality that does not exceed [height]; if everything is bigger, the smallest one. */
+    private fun pickVideo(streams: List<VideoStream>, height: Int): VideoStream? {
+        val ok = streams.filter {
+            it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.format == MediaFormat.MPEG_4 &&
+                (it.codec.isNullOrBlank() || it.codec.startsWith("avc1")) && lines(it) > 0
+        }
+        val fit = ok.filter { lines(it) <= height }
+        return fit.maxWithOrNull(compareBy<VideoStream> { lines(it) }.thenByDescending { it.fps })
+            ?: ok.minByOrNull { lines(it) }
     }
 
     private val FORMAT_ORDER = listOf(MediaFormat.M4A, MediaFormat.MP3, MediaFormat.WEBMA, MediaFormat.OPUS)

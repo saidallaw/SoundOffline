@@ -18,6 +18,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
@@ -27,6 +28,7 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Transformer
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -65,8 +67,17 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     var queued by mutableIntStateOf(0)
         private set
     val progress = MutableStateFlow<Float?>(null)
-    val pendingUrls = mutableStateListOf<String>()
-    private val queue = ArrayDeque<String>()
+    data class Request(val text: String, val choice: Choice)
+    private val pending = mutableStateListOf<Request>()
+    private val queue = ArrayDeque<Request>()
+    @Volatile
+    private var cancelled = false
+    /** YouTube link waiting for the user to pick audio or video. */
+    var askFor by mutableStateOf<String?>(null)
+        private set
+    /** Last pick, offered again next time. Audio is the first-run default. */
+    var choice by mutableStateOf(Choice(prefs.getBoolean("dl_video", false), prefs.getInt("dl_height", 480)))
+        private set
 
     // ---------- suggestions ----------
     var query by mutableStateOf("")
@@ -99,7 +110,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     val currentTrack: Track? get() = tracks.find { it.key == currentKey }
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
-    private var controller: MediaController? = null
+    private var controller by mutableStateOf<MediaController?>(null)
+    val player: Player? get() = controller
+    /** Is the video screen open? Closing it keeps the sound playing. */
+    var videoOpen by mutableStateOf(false)
 
     private val listener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -113,12 +127,21 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             if (!playing) savePosition()
         }
 
+        override fun onPlaybackParametersChanged(p: PlaybackParameters) {
+            // Speed can also be changed from the video screen's own menu.
+            if (p.speed != speed) {
+                speed = p.speed
+                prefs.edit().putFloat("speed", p.speed).apply()
+            }
+        }
+
         override fun onPlaybackStateChanged(state: Int) {
             if (state == Player.STATE_ENDED) currentKey?.let(::markDone)
         }
     }
 
     init {
+        viewModelScope.launch(Dispatchers.IO) { library.cleanTemp() }
         for ((k, v) in prefs.all) {
             when {
                 k.startsWith("pos_") && v is Long -> positions[k.removePrefix("pos_")] = v
@@ -147,8 +170,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         future.addListener({
             val c = runCatching { future.get() }.getOrNull() ?: return@addListener
             controller = c
-            c.addListener(listener)
             c.setPlaybackSpeed(speed)
+            c.addListener(listener)
             currentKey = c.currentMediaItem?.mediaId
             isPlaying = c.isPlaying
         }, ContextCompat.getMainExecutor(app))
@@ -191,7 +214,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     /** Mix of "related" videos from recent downloads, minus what's already downloaded. */
     val recommended: List<Suggestion>
         get() {
-            val have = tracks.map { it.key }.toSet()
+            val have = tracks.map { it.baseKey }.toSet()
             val sources = tracks.filter { it.related.isNotEmpty() }
                 .sortedByDescending { lastPlayed[it.key] ?: it.addedAt }
                 .take(6).map { it.related }
@@ -204,7 +227,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
             return out.take(30)
         }
 
-    fun isDownloaded(s: Suggestion) = s.key != null && tracks.any { it.key == s.key }
+    fun hasAudio(s: Suggestion) = s.key != null && tracks.any { it.key == s.key }
+    fun hasVideo(s: Suggestion) = s.key != null && tracks.any { it.isVideo && it.baseKey == s.key }
 
     // ---------- playback ----------
 
@@ -229,7 +253,14 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun play(t: Track) {
         val c = controller ?: return
-        if (currentKey == t.key) { togglePlay(); return }
+        if (currentKey == t.key) {
+            if (t.isVideo) {
+                if (!c.isPlaying) togglePlay()
+                videoOpen = true
+            } else togglePlay()
+            return
+        }
+        videoOpen = t.isVideo
         savePosition()
         // Parts of the same book play back-to-back automatically.
         val queueList = t.collection?.let { collectionTracks(it) } ?: listOf(t)
@@ -335,58 +366,98 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
 
     // ---------- download queue ----------
 
-    fun download(text: String) {
+    private fun isSoundCloudText(t: String) = Regex("soundcloud\\.com|snd\\.sc").containsMatchIn(t)
+
+    /** Every download button lands here: YouTube asks audio/video first, SoundCloud is audio only. */
+    fun requestDownload(text: String) {
         val t = text.trim()
         if (t.isBlank()) return
         if (!Regex("https?://").containsMatchIn(t)) {
             status = "ده مش رابط. للبحث استخدم تبويب «اقتراحات»"
             return
         }
-        if (t in pendingUrls) return
-        pendingUrls += t
-        queue.addLast(t)
+        if (isSoundCloudText(t)) enqueue(Request(t, Choice(video = false))) else askFor = t
+    }
+
+    fun confirmDownload(c: Choice) {
+        val t = askFor ?: return
+        askFor = null
+        choice = c
+        prefs.edit().putBoolean("dl_video", c.video).putInt("dl_height", c.height).apply()
+        enqueue(Request(t, c))
+    }
+
+    fun dismissAsk() { askFor = null }
+
+    fun isPending(url: String) = pending.any { it.text == url }
+
+    private fun enqueue(r: Request) {
+        if (r in pending) return
+        pending += r
+        queue.addLast(r)
         queued = queue.size
         if (!busy) startWorker()
     }
 
+    fun cancelDownloads() {
+        pending.removeAll(queue.toSet())
+        queue.clear()
+        queued = 0
+        cancelled = true
+        status = "جاري الإلغاء…"
+    }
+
     private fun startWorker() {
         busy = true
+        DownloadService.start(app)
         viewModelScope.launch {
-            while (queue.isNotEmpty()) {
-                val text = queue.removeFirst()
-                queued = queue.size
-                processOne(text)
-                pendingUrls.remove(text)
+            try {
+                while (queue.isNotEmpty()) {
+                    val r = queue.removeFirst()
+                    queued = queue.size
+                    cancelled = false
+                    processOne(r)
+                    pending.remove(r)
+                }
+            } finally {
+                busy = false
+                progress.value = null
+                DownloadService.stop(app)
             }
-            busy = false
-            progress.value = null
         }
     }
 
-    private suspend fun processOne(text: String) {
+    private suspend fun processOne(r: Request) {
         status = "جاري قراءة الرابط…"
         progress.value = null
         try {
-            val list = withContext(Dispatchers.IO) {
-                Media.resolve(text)
-            }
+            val list = withContext(Dispatchers.IO) { Media.resolve(r.text, r.choice) }
             var ok = 0
             var lastError: String? = null
-            list.forEachIndexed { i, p ->
-                if (tracks.any { it.key == p.key }) { ok++; return@forEachIndexed }
+            for ((i, p) in list.withIndex()) {
+                if (cancelled) throw CancelledException()
+                if (tracks.any { it.key == p.key }) { ok++; continue }
                 val prefix = if (list.size > 1) "(${i + 1}/${list.size}) " else ""
-                status = "${prefix}جاري تحميل: ${p.title}"
+                val kind = if (p.isVideo) "فيديو" else "صوت"
+                val line = "${prefix}جاري تحميل $kind: ${p.title}"
+                status = line
                 progress.value = 0f
+                DownloadService.update(app, line, 0)
                 try {
                     val fetched = withContext(Dispatchers.IO) {
                         var last = -1
                         p.fetch(library.audioDir) { f ->
+                            if (cancelled) throw CancelledException()
                             val pct = (f * 100).toInt()
-                            if (pct != last) { last = pct; progress.value = f }
+                            if (pct != last) {
+                                last = pct
+                                progress.value = f
+                                DownloadService.update(app, line, pct)
+                            }
                         }
                     }
                     var file = fetched.file
-                    if (file.extension == "mp4") {
+                    if (!p.isVideo && file.extension == "mp4") {
                         status = "${prefix}تجهيز الملف…"
                         progress.value = null
                         file = remux(file)
@@ -410,10 +481,15 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                         addedAt = System.currentTimeMillis(),
                         chapters = fetched.chapters,
                         related = fetched.related,
+                        isVideo = p.isVideo,
                     )
                     tracks = tracks.filter { it.key != track.key } + track
                     persist()
                     ok++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: CancelledException) {
+                    throw e
                 } catch (e: Exception) {
                     lastError = friendly(e)
                 }
@@ -424,7 +500,11 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
                 ok > 0 -> "اتحمل $ok من ${list.size} — آخر خطأ: $lastError"
                 else -> lastError
             }
-            if (ok > 0 && input.trim() == text) input = ""
+            if (ok > 0 && input.trim() == r.text) input = ""
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: CancelledException) {
+            status = "اتلغى التحميل"
         } catch (e: Exception) {
             status = friendly(e)
         }
@@ -492,10 +572,13 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         is ContentNotAvailableException -> "المقطع مش متاح (خاص أو محذوف أو مقيّد)"
         is ExtractionException -> "مشكلة في قراءة المصدر — غالبًا محتاج تحديث NewPipeExtractor"
         is IllegalArgumentException -> "الرابط مش صحيح"
-        else -> e.message ?: e.toString()
+        else -> if (e.message?.contains("ENOSPC") == true) "مساحة الموبايل مش كفاية"
+        else e.message ?: e.toString()
     }
 
     override fun onCleared() {
+        cancelled = true
+        DownloadService.stop(app)
         savePosition()
         controller?.removeListener(listener)
         controllerFuture?.let { MediaController.releaseFuture(it) }
