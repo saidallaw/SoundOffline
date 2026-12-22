@@ -36,7 +36,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import android.util.Log
+import org.schabi.newpipe.extractor.exceptions.AgeRestrictedContentException
 import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
+import org.schabi.newpipe.extractor.exceptions.GeographicRestrictionException
+import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.exceptions.ExtractionException
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import java.io.File
@@ -564,17 +568,21 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun friendly(e: Exception): String = when (e) {
+    private fun friendly(e: Exception): String = Log.w("Sma3ni", "failed", e).let { when (e) {
         is ScException -> e.message ?: "خطأ"
         is HttpError -> if (e.code == 403) "السيرفر رفض الطلب (403) — جرب تاني" else "خطأ من السيرفر (${e.code})"
         is UnknownHostException -> "مفيش اتصال بالإنترنت"
         is ReCaptchaException -> "يوتيوب طالب تحقق (كابتشا) — جرب بعد شوية"
-        is ContentNotAvailableException -> "المقطع مش متاح (خاص أو محذوف أو مقيّد)"
+        is SignInConfirmNotBotException ->
+            "يوتيوب طالب تأكيد إنك مش روبوت. ده بيحصل من بعض الشبكات: جرب بعد شوية أو من شبكة تانية (واي فاي/موبايل داتا)"
+        is AgeRestrictedContentException -> "المقطع ده للكبار بس ويوتيوب مش بيسمح بتحميله من غير تسجيل دخول"
+        is GeographicRestrictionException -> "المقطع ده مش متاح في بلدك"
+        is ContentNotAvailableException -> "المقطع مش متاح: ${e.message}"
         is ExtractionException -> "مشكلة في قراءة المصدر — غالبًا محتاج تحديث NewPipeExtractor"
         is IllegalArgumentException -> "الرابط مش صحيح"
         else -> if (e.message?.contains("ENOSPC") == true) "مساحة الموبايل مش كفاية"
         else e.message ?: e.toString()
-    }
+    } }
 
     override fun onCleared() {
         cancelled = true
