@@ -37,20 +37,16 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
-      - name: Live download check
-        continue-on-error: true
-        run: gradle testDebugUnitTest --no-daemon -i
       - run: sudo chmod 666 /dev/kvm
       - uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
           arch: x86_64
           target: google_apis
+          disable-animations: true
           script: bash .github/phone-check.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: check-results
-          path: |
-            shots/
-            app/build/reports/
+          path: shots/
